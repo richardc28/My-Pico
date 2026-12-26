@@ -3,5 +3,7 @@ build/
 .cmake/
 CMakeUserPresets.json
 
+secrets.h
+
 *~
 *.swp
