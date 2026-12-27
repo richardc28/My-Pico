@@ -33,17 +33,11 @@
    - V3.0 背光與液晶對比度需要 5V 供電，若撥在 3.3V 螢幕字會過淡或看不見。
    - Pico 2 W（RP2350）的一般數位腳位（GP6/GP7）在通電時支援 5V 容忍，接在 `I2C1` 可安全使用。
 
-### B. Grove - Temperature Sensor v1.2（走 3.3V 排針，⚠️ 勿直接插 5V Shield 的 `A0`）
-Grove Temperature Sensor v1.2 是類比 NTC 熱敏電阻（腳位 `SIG / NC / VCC / GND`）。因為 Shield 開關撥在 **5V**，而 **RP2350 的類比腳位（GP26–GP28）不耐 5V**（上限 3.3V），**請勿直接用 4-pin Grove 線插在 5V 模式的 `A0` 孔**！
-
-請改用 3 條杜邦線（或 Grove 轉杜邦線）接到 Grove Shield 側邊排針的 **3.3V 腳位**：
-
-| 感測器腳位 | 接到 Pico / Shield 排針 | 說明 |
-| :--- | :--- | :--- |
-| **`VCC`** | **`3V3`（Pin 36）** | 與 ADC 參考電壓 3.3V 一致，安全又準確 |
-| **`GND`** | **`GND`（例如 Pin 38）** | 共地 |
-| **`SIG`** | **`GP26`（Pin 31 / `ADC0`）** | 類比電壓輸出 |
-| **`NC`** | 不接 | 空腳 |
+### B. Grove - Temperature Sensor v1.2（直接用原廠 Grove 線插 `A0`）
+Grove Temperature Sensor v1.2 是純被動 100kΩ NTC 熱敏電阻分壓模組（腳位 `SIG / NC / VCC / GND`），直接用原本的 4-pin Grove 線插在 Shield 的 **`A0`**（`GP26 / ADC0`）即可：
+- 在 Shield **`5V`** 模式下，室內溫度 **10°C ~ 38°C** 經 100kΩ 分壓後的輸出電壓為 `1.65V ~ 3.17V`（皆在 Pico 2 W 的 3.3V ADC 範圍內），程式已內建 `5.0V / 3.3V` 分壓補償公式。
+- ⚠️ **注意**：請用於一般室內室溫量測，**不要**將感測器接觸超過 40°C 的高溫熱源（例如熱水、吹風機），否則輸出電壓會超過 3.3V 造成讀數飽和。
+- 若與家中溫度計相比有 1°C 左右偏差，通常是 USB 供電實際電壓略低於 5.0V（如 4.85V–4.95V），可微調 `grove_temp_sensor.h` 中的 `GROVE_TEMP_SUPPLY_V` 校正。
 
 ---
 
