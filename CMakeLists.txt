@@ -35,6 +35,7 @@ set(FREERTOS_SRC
 add_executable(pico2w_app
     main.c
     grove_rgb_lcd.c
+    grove_temp_sensor.c
     ntp_client.c
     cwa_weather.c
     ${FREERTOS_SRC}
@@ -62,6 +63,7 @@ target_link_libraries(pico2w_app
     hardware_timer
     hardware_sync
     hardware_i2c
+    hardware_adc
     pico_cyw43_arch_lwip_threadsafe_background
     pico_lwip_mbedtls
     pico_mbedtls
