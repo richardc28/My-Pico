@@ -20,7 +20,7 @@
 #define CWA_PORT             443
 #define CWA_HTTP_BUF_SIZE    (32 * 1024)
 #define CWA_REQ_BUF_SIZE     1024
-#define CWA_TIMEOUT_MS       25000
+#define CWA_TIMEOUT_MS       15000
 #define TAIWAN_UTC_OFFSET_S  (8 * 3600)
 
 /*
@@ -30,48 +30,63 @@
 #define CWA_ELEMENTS_ENCODED \
     "%E6%BA%AB%E5%BA%A6,%E7%9B%B8%E5%B0%8D%E6%BF%95%E5%BA%A6,3%E5%B0%8F%E6%99%82%E9%99%8D%E9%9B%A8%E6%A9%9F%E7%8E%87"
 
-/* Static buffers in BSS to avoid FreeRTOS task stack overflow and heap fragmentation */
+/* Static buffers and state in BSS to avoid FreeRTOS task stack overflow & dangling callbacks */
 static char s_http_buf[CWA_HTTP_BUF_SIZE];
 static char s_req_buf[CWA_REQ_BUF_SIZE];
+static struct altcp_tls_config *s_tls_cfg = NULL;
 
 typedef struct {
     struct altcp_pcb *pcb;
     const char *request;
+    uint32_t active_gen;
     size_t rx_len;
     bool truncated;
+    volatile bool in_flight;
     volatile bool complete;
     volatile int error;
 } https_state_t;
 
-static err_t https_close(https_state_t *st) {
+static https_state_t s_https;
+
+static err_t https_close_locked(bool force_abort) {
     err_t err = ERR_OK;
-    st->complete = true;
-    if (st->pcb != NULL) {
-        altcp_arg(st->pcb, NULL);
-        altcp_poll(st->pcb, NULL, 0);
-        altcp_recv(st->pcb, NULL);
-        altcp_err(st->pcb, NULL);
-        err = altcp_close(st->pcb);
-        if (err != ERR_OK) {
-            altcp_abort(st->pcb);
+    s_https.complete = true;
+    s_https.in_flight = false;
+    if (s_https.pcb != NULL) {
+        struct altcp_pcb *pcb = s_https.pcb;
+        s_https.pcb = NULL;
+        altcp_arg(pcb, NULL);
+        altcp_poll(pcb, NULL, 0);
+        altcp_recv(pcb, NULL);
+        altcp_err(pcb, NULL);
+        if (force_abort) {
+            altcp_abort(pcb);
             err = ERR_ABRT;
+        } else {
+            err = altcp_close(pcb);
+            if (err != ERR_OK) {
+                altcp_abort(pcb);
+                err = ERR_ABRT;
+            }
         }
-        st->pcb = NULL;
     }
     return err;
 }
 
 static err_t https_connected_cb(void *arg, struct altcp_pcb *pcb, err_t err) {
-    https_state_t *st = (https_state_t *)arg;
+    uint32_t gen = (uint32_t)(uintptr_t)arg;
+    if (!s_https.in_flight || gen != s_https.active_gen) {
+        return ERR_OK;
+    }
     if (err != ERR_OK) {
-        st->error = -1;
-        return https_close(st);
+        s_https.error = -1;
+        return https_close_locked(true);
     }
 
-    err = altcp_write(pcb, st->request, (u16_t)strlen(st->request), TCP_WRITE_FLAG_COPY);
+    err = altcp_write(pcb, s_https.request, (u16_t)strlen(s_https.request), TCP_WRITE_FLAG_COPY);
     if (err != ERR_OK) {
-        st->error = -2;
-        return https_close(st);
+        s_https.error = -2;
+        return https_close_locked(true);
     }
     altcp_output(pcb);
     return ERR_OK;
@@ -79,23 +94,30 @@ static err_t https_connected_cb(void *arg, struct altcp_pcb *pcb, err_t err) {
 
 static err_t https_recv_cb(void *arg, struct altcp_pcb *pcb, struct pbuf *p, err_t err) {
     (void)err;
-    https_state_t *st = (https_state_t *)arg;
+    uint32_t gen = (uint32_t)(uintptr_t)arg;
+
+    if (!s_https.in_flight || gen != s_https.active_gen) {
+        if (p) {
+            pbuf_free(p);
+        }
+        return ERR_OK;
+    }
 
     if (!p) {
         /* Clean EOF from server */
-        return https_close(st);
+        return https_close_locked(false);
     }
 
     if (p->tot_len > 0) {
-        size_t avail = (CWA_HTTP_BUF_SIZE - 1) - st->rx_len;
+        size_t avail = (CWA_HTTP_BUF_SIZE - 1) - s_https.rx_len;
         size_t to_copy = (p->tot_len <= avail) ? p->tot_len : avail;
         if (to_copy > 0) {
-            pbuf_copy_partial(p, s_http_buf + st->rx_len, (u16_t)to_copy, 0);
-            st->rx_len += to_copy;
-            s_http_buf[st->rx_len] = '\0';
+            pbuf_copy_partial(p, s_http_buf + s_https.rx_len, (u16_t)to_copy, 0);
+            s_https.rx_len += to_copy;
+            s_http_buf[s_https.rx_len] = '\0';
         }
         if (p->tot_len > avail) {
-            st->truncated = true;
+            s_https.truncated = true;
         }
         altcp_recved(pcb, p->tot_len);
     }
@@ -106,36 +128,49 @@ static err_t https_recv_cb(void *arg, struct altcp_pcb *pcb, struct pbuf *p, err
 
 static err_t https_poll_cb(void *arg, struct altcp_pcb *pcb) {
     (void)pcb;
-    https_state_t *st = (https_state_t *)arg;
-    st->error = -3;
-    return https_close(st);
+    uint32_t gen = (uint32_t)(uintptr_t)arg;
+    if (!s_https.in_flight || gen != s_https.active_gen) {
+        return ERR_OK;
+    }
+    s_https.error = -3;
+    return https_close_locked(true);
 }
 
 static void https_err_cb(void *arg, err_t err) {
     (void)err;
-    https_state_t *st = (https_state_t *)arg;
+    uint32_t gen = (uint32_t)(uintptr_t)arg;
+    if (!s_https.in_flight || gen != s_https.active_gen) {
+        return;
+    }
     /* Note: lwIP already freed pcb before invoking err callback */
-    st->pcb = NULL;
-    st->error = -4;
-    st->complete = true;
+    s_https.pcb = NULL;
+    s_https.error = -4;
+    s_https.in_flight = false;
+    s_https.complete = true;
 }
 
-static void https_connect_ip(const ip_addr_t *ipaddr, https_state_t *st) {
-    err_t err = altcp_connect(st->pcb, ipaddr, CWA_PORT, https_connected_cb);
+static void https_connect_ip_locked(const ip_addr_t *ipaddr) {
+    if (!s_https.in_flight || !s_https.pcb) {
+        return;
+    }
+    err_t err = altcp_connect(s_https.pcb, ipaddr, CWA_PORT, https_connected_cb);
     if (err != ERR_OK) {
-        st->error = -5;
-        https_close(st);
+        s_https.error = -5;
+        https_close_locked(true);
     }
 }
 
 static void https_dns_cb(const char *name, const ip_addr_t *ipaddr, void *arg) {
     (void)name;
-    https_state_t *st = (https_state_t *)arg;
+    uint32_t gen = (uint32_t)(uintptr_t)arg;
+    if (!s_https.in_flight || gen != s_https.active_gen) {
+        return;
+    }
     if (ipaddr) {
-        https_connect_ip(ipaddr, st);
+        https_connect_ip_locked(ipaddr);
     } else {
-        st->error = -6;
-        https_close(st);
+        s_https.error = -6;
+        https_close_locked(true);
     }
 }
 
@@ -152,58 +187,62 @@ static cwa_status_t https_get_cwa(const char *path, int *out_http_status, const 
 
     s_http_buf[0] = '\0';
 
-    struct altcp_tls_config *tls_cfg = altcp_tls_create_config_client(NULL, 0);
-    if (!tls_cfg) {
-        return CWA_ERR_TLS_INIT;
+    if (!s_tls_cfg) {
+        s_tls_cfg = altcp_tls_create_config_client(NULL, 0);
+        if (!s_tls_cfg) {
+            return CWA_ERR_TLS_INIT;
+        }
     }
-
-    https_state_t st;
-    memset(&st, 0, sizeof(st));
-    st.request = s_req_buf;
 
     cyw43_arch_lwip_begin();
-    st.pcb = altcp_tls_new(tls_cfg, IPADDR_TYPE_ANY);
-    if (!st.pcb) {
+    s_https.active_gen++;
+    uint32_t my_gen = s_https.active_gen;
+    s_https.request = s_req_buf;
+    s_https.rx_len = 0;
+    s_https.truncated = false;
+    s_https.error = 0;
+    s_https.complete = false;
+    s_https.in_flight = true;
+
+    s_https.pcb = altcp_tls_new(s_tls_cfg, IPADDR_TYPE_ANY);
+    if (!s_https.pcb) {
+        s_https.in_flight = false;
         cyw43_arch_lwip_end();
-        altcp_tls_free_config(tls_cfg);
         return CWA_ERR_TLS_INIT;
     }
 
-    altcp_arg(st.pcb, &st);
-    altcp_poll(st.pcb, https_poll_cb, 40); /* ~20s lwIP poll timeout */
-    altcp_recv(st.pcb, https_recv_cb);
-    altcp_err(st.pcb, https_err_cb);
+    altcp_arg(s_https.pcb, (void *)(uintptr_t)my_gen);
+    altcp_poll(s_https.pcb, https_poll_cb, 28); /* ~14s lwIP poll timeout */
+    altcp_recv(s_https.pcb, https_recv_cb);
+    altcp_err(s_https.pcb, https_err_cb);
 
     /* SNI is required by opendata.cwa.gov.tw */
-    mbedtls_ssl_set_hostname((mbedtls_ssl_context *)altcp_tls_context(st.pcb), CWA_HOST);
+    mbedtls_ssl_set_hostname((mbedtls_ssl_context *)altcp_tls_context(s_https.pcb), CWA_HOST);
 
     ip_addr_t server_ip;
-    err_t err = dns_gethostbyname(CWA_HOST, &server_ip, https_dns_cb, &st);
+    err_t err = dns_gethostbyname(CWA_HOST, &server_ip, https_dns_cb, (void *)(uintptr_t)my_gen);
     if (err == ERR_OK) {
-        https_connect_ip(&server_ip, &st);
+        https_connect_ip_locked(&server_ip);
     } else if (err != ERR_INPROGRESS) {
-        st.error = -7;
-        https_close(&st);
+        s_https.error = -7;
+        https_close_locked(true);
     }
     cyw43_arch_lwip_end();
 
     uint32_t elapsed = 0;
-    while (!st.complete && elapsed < CWA_TIMEOUT_MS) {
+    while (!s_https.complete && elapsed < CWA_TIMEOUT_MS) {
         vTaskDelay(pdMS_TO_TICKS(50));
         elapsed += 50;
     }
 
-    if (!st.complete) {
+    if (!s_https.complete) {
         cyw43_arch_lwip_begin();
-        https_close(&st);
+        https_close_locked(true);
         cyw43_arch_lwip_end();
-        altcp_tls_free_config(tls_cfg);
         return CWA_ERR_TIMEOUT;
     }
 
-    altcp_tls_free_config(tls_cfg);
-
-    if (st.error != 0 && st.rx_len == 0) {
+    if (s_https.error != 0 && s_https.rx_len == 0) {
         return CWA_ERR_CONNECT;
     }
 

@@ -144,6 +144,17 @@ static void vLcdDisplayTask(void *pvParameters) {
     }
 }
 
+#define NTP_MAX_RETRIES 3
+#define CWA_MAX_RETRIES 3
+
+static void wifi_force_disconnect(void) {
+    safe_log("[Core 0] Resetting Wi-Fi link...\n");
+    cyw43_arch_lwip_begin();
+    cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
+    cyw43_arch_lwip_end();
+    vTaskDelay(pdMS_TO_TICKS(1000));
+}
+
 static bool wifi_ensure_connected(void) {
     if (cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA) == CYW43_LINK_UP) {
         return true;
@@ -164,7 +175,13 @@ static bool wifi_ensure_connected(void) {
         return false;
     }
 
-    safe_log("[Core 0] Wi-Fi connected!\n");
+    /* Disable Wi-Fi power-save sleep to prevent UDP (NTP) drops and TLS stalls */
+    cyw43_arch_lwip_begin();
+    cyw43_wifi_pm(&cyw43_state, CYW43_NO_POWERSAVE_MODE);
+    cyw43_arch_lwip_end();
+    safe_log("[Core 0] Wi-Fi connected (power-save disabled)!\n");
+    /* Brief settle delay for router ARP/DHCP before first UDP/DNS packet */
+    vTaskDelay(pdMS_TO_TICKS(500));
     return true;
 }
 
@@ -207,6 +224,9 @@ static void vWeatherNetTask(void *pvParameters) {
     }
 
     cyw43_arch_enable_sta_mode();
+    cyw43_arch_lwip_begin();
+    cyw43_wifi_pm(&cyw43_state, CYW43_NO_POWERSAVE_MODE);
+    cyw43_arch_lwip_end();
     safe_log("[Core 0] CYW43 STA mode enabled.\n");
 
     if (strcmp(WIFI_SSID, "YOUR_WIFI_SSID") == 0) {
@@ -221,17 +241,36 @@ static void vWeatherNetTask(void *pvParameters) {
 
         if (!wifi_ensure_connected()) {
             cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0);
-            vTaskDelay(pdMS_TO_TICKS(10000));
+            vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }
 
-        lcd_post("Syncing Time...", "NTP (UTC+8)", 0, 140, 220);
+        /* 1. Sync time via NTP with multi-attempt retry */
         time_t utc_now = 0;
-        if (!ntp_sync_time(&utc_now, 12000)) {
-            safe_log("[Core 0] NTP sync failed, retrying in 15s...\n");
-            lcd_post("NTP Sync Failed", "Retrying...", 220, 120, 0);
+        bool ntp_ok = false;
+        for (int attempt = 1; attempt <= NTP_MAX_RETRIES; attempt++) {
+            char step_line[17];
+            snprintf(step_line, sizeof(step_line), "Syncing NTP %d/%d", attempt, NTP_MAX_RETRIES);
+            lcd_post(step_line, "Taiwan (UTC+8)", 0, 140, 220);
+            safe_log("[Core 0] %s...\n", step_line);
+
+            if (ntp_sync_time(&utc_now, 14000)) {
+                ntp_ok = true;
+                break;
+            }
+            safe_log("[Core 0] NTP attempt %d/%d failed.\n", attempt, NTP_MAX_RETRIES);
+            if (attempt < NTP_MAX_RETRIES) {
+                vTaskDelay(pdMS_TO_TICKS(2000));
+            }
+        }
+
+        if (!ntp_ok) {
+            safe_log("[Core 0] NTP failed after %d retries -> reconnecting Wi-Fi...\n",
+                     NTP_MAX_RETRIES);
+            lcd_post("NTP Sync Failed", "Reconnect WiFi", 220, 120, 0);
             cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0);
-            vTaskDelay(pdMS_TO_TICKS(15000));
+            wifi_force_disconnect();
+            vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }
 
@@ -255,13 +294,29 @@ static void vWeatherNetTask(void *pvParameters) {
             continue;
         }
 
-        lcd_post("Fetching CWA...", "Banqiao 09-19", 180, 180, 220);
+        /* 2. Fetch CWA Banqiao weather with multi-attempt retry */
         cwa_weather_report_t report;
-        cwa_status_t st = cwa_fetch_daytime_weather(CWA_API_KEY,
-                                                    CWA_DATASET_ID,
-                                                    CWA_LOCATION_ENCODED,
-                                                    utc_now,
-                                                    &report);
+        cwa_status_t st = CWA_ERR_TIMEOUT;
+        for (int attempt = 1; attempt <= CWA_MAX_RETRIES; attempt++) {
+            char step_line[17];
+            snprintf(step_line, sizeof(step_line), "Fetch CWA %d/%d", attempt, CWA_MAX_RETRIES);
+            lcd_post(step_line, "Banqiao 09-19", 180, 180, 220);
+            safe_log("[Core 0] %s...\n", step_line);
+
+            st = cwa_fetch_daytime_weather(CWA_API_KEY,
+                                           CWA_DATASET_ID,
+                                           CWA_LOCATION_ENCODED,
+                                           utc_now,
+                                           &report);
+            if (st == CWA_OK || st == CWA_ERR_HTTP_UNAUTHORIZED || st == CWA_ERR_NO_KEY) {
+                break;
+            }
+            safe_log("[Core 0] CWA attempt %d/%d failed: %s (http=%d)\n",
+                     attempt, CWA_MAX_RETRIES, cwa_status_str(st), report.http_status);
+            if (attempt < CWA_MAX_RETRIES) {
+                vTaskDelay(pdMS_TO_TICKS(3000));
+            }
+        }
         cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0);
 
         if (st == CWA_OK) {
@@ -276,10 +331,13 @@ static void vWeatherNetTask(void *pvParameters) {
         } else {
             char err_line[17];
             snprintf(err_line, sizeof(err_line), "%s (%d)", cwa_status_str(st), report.http_status);
-            safe_log("[Core 0] CWA fetch error: %s (http=%d)\n",
+            safe_log("[Core 0] CWA fetch error after retries: %s (http=%d)\n",
                      cwa_status_str(st), report.http_status);
             lcd_post("CWA Fetch Error", err_line, 255, 60, 0);
-            vTaskDelay(pdMS_TO_TICKS(30000));
+            if (st != CWA_ERR_HTTP_UNAUTHORIZED && st != CWA_ERR_NO_KEY) {
+                wifi_force_disconnect();
+            }
+            vTaskDelay(pdMS_TO_TICKS(15000));
         }
     }
 }
