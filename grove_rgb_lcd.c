@@ -175,6 +175,10 @@ void grove_lcd_set_rgb(uint8_t r, uint8_t g, uint8_t b) {
 
 void grove_lcd_sleep(void) {
     grove_lcd_set_rgb(0, 0, 0);
+    if (!s_rgb_is_v5) {
+        /* Force all PCA9633 LED driver outputs hardware OFF */
+        rgb_set_reg(REG_OUTPUT, 0x00);
+    }
     grove_lcd_clear();
     /* Display OFF (bit 2 cleared), cursor OFF, blink OFF */
     lcd_send_cmd(LCD_DISPLAYCONTROL);
@@ -183,4 +187,9 @@ void grove_lcd_sleep(void) {
 void grove_lcd_wake(void) {
     lcd_send_cmd(LCD_DISPLAYCONTROL | LCD_DISPLAYON);
     grove_lcd_clear();
+    if (!s_rgb_is_v5) {
+        rgb_set_reg(REG_MODE1, 0x00);
+        rgb_set_reg(REG_OUTPUT, 0xFF);
+        rgb_set_reg(REG_MODE2, 0x20);
+    }
 }

@@ -259,8 +259,8 @@ static void vLcdButtonTask(void *pvParameters) {
     bool wait_release = gpio_get(GROVE_BUTTON_GPIO);
     uint8_t high_streak = 0;
 
-    TickType_t wake_deadline = 0;
-    TickType_t next_temp_tick = 0;
+    uint64_t wake_deadline_us = 0;
+    uint64_t next_temp_us = 0;
 
     cwa_weather_report_t current_weather;
     memset(&current_weather, 0, sizeof(current_weather));
@@ -272,7 +272,7 @@ static void vLcdButtonTask(void *pvParameters) {
     lcd_evt_t evt;
     while (true) {
         BaseType_t got_evt = xQueueReceive(s_lcd_queue, &evt, pdMS_TO_TICKS(BUTTON_POLL_MS));
-        TickType_t now = xTaskGetTickCount();
+        uint64_t now_us = time_us_64();
 
         if (!lcd_awake) {
             /* Discard any stale queue messages while sleeping */
@@ -298,7 +298,7 @@ static void vLcdButtonTask(void *pvParameters) {
                     lcd_awake = true;
                     showing_weather = false;
                     s_session_active = true;
-                    wake_deadline = now + pdMS_TO_TICKS((uint32_t)LCD_AWAKE_SECONDS * 1000UL);
+                    wake_deadline_us = now_us + ((uint64_t)LCD_AWAKE_SECONDS * 1000000ULL);
 
                     grove_lcd_wake();
                     grove_lcd_set_rgb(80, 60, 220);
@@ -319,7 +319,7 @@ static void vLcdButtonTask(void *pvParameters) {
 
         /* --- lcd_awake == true: button presses are completely ignored --- */
 
-        if ((int32_t)(now - wake_deadline) >= 0) {
+        if (now_us >= wake_deadline_us) {
             /* 1 minute elapsed -> turn LCD off and return to idle */
             lcd_awake = false;
             showing_weather = false;
@@ -351,15 +351,15 @@ static void vLcdButtonTask(void *pvParameters) {
                 showing_weather = true;
                 render_weather_now(&current_weather, last_l0, last_l1,
                                    &last_r, &last_g, &last_b, true);
-                next_temp_tick = now + pdMS_TO_TICKS(INDOOR_REFRESH_MS);
+                next_temp_us = now_us + ((uint64_t)INDOOR_REFRESH_MS * 1000ULL);
             }
         }
 
         /* Periodically refresh live indoor temperature while weather is displayed */
-        if (showing_weather && (int32_t)(now - next_temp_tick) >= 0) {
+        if (showing_weather && now_us >= next_temp_us) {
             render_weather_now(&current_weather, last_l0, last_l1,
                                &last_r, &last_g, &last_b, false);
-            next_temp_tick = now + pdMS_TO_TICKS(INDOOR_REFRESH_MS);
+            next_temp_us = now_us + ((uint64_t)INDOOR_REFRESH_MS * 1000ULL);
         }
     }
 }
@@ -372,7 +372,7 @@ static void wifi_disconnect_clean(void) {
     vTaskDelay(pdMS_TO_TICKS(300));
 }
 
-static bool wifi_connect_fresh(void) {
+static bool wifi_connect_fresh(int try_idx) {
     if (strcmp(WIFI_SSID, "YOUR_WIFI_SSID") == 0) {
         return false;
     }
@@ -381,24 +381,58 @@ static bool wifi_connect_fresh(void) {
         return true;
     }
 
-    lcd_post_status("Connecting WiFi", WIFI_SSID, 80, 60, 220);
-    safe_log("[Core 0] Connecting to Wi-Fi SSID: %s\n", WIFI_SSID);
+    char l0[17];
+    snprintf(l0, sizeof(l0), "WiFi Join %d/2", try_idx);
+    lcd_post_status(l0, WIFI_SSID, 80, 60, 220);
+    safe_log("[Core 0] Connecting to Wi-Fi SSID: %s (try %d/2)\n", WIFI_SSID, try_idx);
 
-    int rc = cyw43_arch_wifi_connect_timeout_ms(WIFI_SSID, WIFI_PASSWORD,
-                                                CYW43_AUTH_WPA2_AES_PSK, 15000);
+    int rc = cyw43_arch_wifi_connect_async(WIFI_SSID, WIFI_PASSWORD,
+                                           CYW43_AUTH_WPA2_AES_PSK);
     if (rc != 0) {
-        safe_log("[Core 0] Wi-Fi connect failed (rc=%d)\n", rc);
-        lcd_post_status("WiFi Failed!", "Check 2.4G WiFi", 220, 40, 40);
+        safe_log("[Core 0] wifi_connect_async error (rc=%d)\n", rc);
+        lcd_post_status("WiFi Start Err", "Retrying...", 220, 40, 40);
         return false;
     }
 
-    /* Disable Wi-Fi power-save sleep to prevent UDP (NTP) drops and TLS stalls */
-    cyw43_arch_lwip_begin();
-    cyw43_wifi_pm(&cyw43_state, CYW43_NO_POWERSAVE_MODE);
-    cyw43_arch_lwip_end();
-    safe_log("[Core 0] Wi-Fi connected (power-save disabled)!\n");
-    session_delay_ms(500);
-    return s_session_active;
+    /* Non-blocking FreeRTOS poll so Core 0 never stalls inside SDK wait loops */
+    uint64_t start_us = time_us_64();
+    int last_sec = -1;
+    while (s_session_active) {
+        int link = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
+        if (link == CYW43_LINK_UP) {
+            /* Disable Wi-Fi power-save only AFTER link is established */
+            cyw43_arch_lwip_begin();
+            cyw43_wifi_pm(&cyw43_state, CYW43_NO_POWERSAVE_MODE);
+            cyw43_arch_lwip_end();
+            safe_log("[Core 0] Wi-Fi connected (power-save disabled)!\n");
+            session_delay_ms(400);
+            return s_session_active;
+        }
+        if (link < 0) {
+            safe_log("[Core 0] Wi-Fi link failed (status=%d)\n", link);
+            lcd_post_status("WiFi Failed!", "Retrying...", 220, 40, 40);
+            return false;
+        }
+
+        uint32_t elapsed_ms = (uint32_t)((time_us_64() - start_us) / 1000ULL);
+        if (elapsed_ms >= 15000) {
+            safe_log("[Core 0] Wi-Fi connect timed out (status=%d)\n", link);
+            lcd_post_status("WiFi Timeout!", "Retrying...", 220, 40, 40);
+            return false;
+        }
+
+        int sec = (int)(elapsed_ms / 1000U);
+        if (sec != last_sec) {
+            last_sec = sec;
+            char l1[17];
+            snprintf(l1, sizeof(l1), "%.10s %2ds", WIFI_SSID, sec);
+            lcd_post_status(l0, l1, 80, 60, 220);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+
+    return false;
 }
 
 /* Demo loop when secrets.h / CWA_API_KEY is not configured yet */
@@ -442,7 +476,7 @@ static void run_single_weather_session(void) {
     /* 1. Connect Wi-Fi (up to 2 tries within the 60s window) */
     bool wifi_ok = false;
     for (int try_i = 1; try_i <= 2 && s_session_active; try_i++) {
-        if (wifi_connect_fresh()) {
+        if (wifi_connect_fresh(try_i)) {
             wifi_ok = true;
             break;
         }
@@ -550,6 +584,9 @@ static void run_single_weather_session(void) {
 static void vWeatherNetTask(void *pvParameters) {
     (void)pvParameters;
 
+    /* Give Core 1 a brief moment to initialize LCD and put it to sleep first */
+    vTaskDelay(pdMS_TO_TICKS(300));
+
     if (cyw43_arch_init_with_country(CYW43_COUNTRY_TAIWAN) != 0) {
         safe_log("[Core 0] cyw43_arch_init failed!\n");
         while (true) {
@@ -558,9 +595,6 @@ static void vWeatherNetTask(void *pvParameters) {
     }
 
     cyw43_arch_enable_sta_mode();
-    cyw43_arch_lwip_begin();
-    cyw43_wifi_pm(&cyw43_state, CYW43_NO_POWERSAVE_MODE);
-    cyw43_arch_lwip_end();
     cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0);
     safe_log("[Core 0] CYW43 ready. Standby until button press on GP%u.\n",
              (unsigned)GROVE_BUTTON_GPIO);

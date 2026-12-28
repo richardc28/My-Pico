@@ -21,6 +21,13 @@
 #define configUSE_COUNTING_SEMAPHORES           1
 #define configQUEUE_REGISTRY_SIZE               8
 #define configUSE_QUEUE_SETS                    1
+#define configUSE_TIME_SLICING                  1
+
+/* 軟體 Timer（RP2350 port 的 xEventGroupSetBitsFromISR / pico_sync interop 必備） */
+#define configUSE_TIMERS                        1
+#define configTIMER_TASK_PRIORITY               ( configMAX_PRIORITIES - 1 )
+#define configTIMER_QUEUE_LENGTH                10
+#define configTIMER_TASK_STACK_DEPTH            1024
 
 /* 記憶體管理 */
 #define configSUPPORT_STATIC_ALLOCATION         0
@@ -31,16 +38,14 @@
 extern void vApplicationAssert( const char *pcFileName, uint32_t ulLine );
 #define configASSERT( x ) if( ( x ) == 0 ) vApplicationAssert( __FILE__, __LINE__ )
 
-/* --- RP2350 (Cortex-M33) 特定設定 --- */
-#define configPRIO_BITS                         3
-#define configLIBRARY_LOWEST_INTERRUPT_PRIORITY      0x07
-#define configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY 0x05
-
-#define configKERNEL_INTERRUPT_PRIORITY \
-    ( configLIBRARY_LOWEST_INTERRUPT_PRIORITY << ( 8 - configPRIO_BITS ) )
-
-#define configMAX_SYSCALL_INTERRUPT_PRIORITY \
-    ( configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY << ( 8 - configPRIO_BITS ) )
+/* --- RP2350 (Cortex-M33, 4-bit NVIC priority) 特定設定 --- */
+/*
+ * Pico SDK 預設中斷 (CYW43 Wi-Fi / USB / Timer) 優先權為 0x80 (128)。
+ * 依照 Raspberry Pi 官方 pico-examples 設定為 16 (0x10)，確保 SDK ISR
+ * 呼叫 FreeRTOS FromISR API 時不會觸發 portASSERT_IF_INTERRUPT_PRIORITY_INVALID。
+ */
+#define configKERNEL_INTERRUPT_PRIORITY         255
+#define configMAX_SYSCALL_INTERRUPT_PRIORITY    16
 
 /* FPU 與架構設定 (RP2350 必備) */
 #define configENABLE_FPU                        1
@@ -48,23 +53,22 @@ extern void vApplicationAssert( const char *pcFileName, uint32_t ulLine );
 #define configENABLE_TRUSTZONE                  0
 #define configRUN_FREERTOS_SECURE_ONLY          1
 
+/* RP2xxx SDK Interop */
+#define configSUPPORT_PICO_SYNC_INTEROP         1
+#define configSUPPORT_PICO_TIME_INTEROP         1
+
 /* --- 多核 (SMP) 設定 --- */
-/* 建議先用單核跑通 USB，確認沒問題後再將以下改為 2 */
-#define configNUMBER_OF_CORES                   2 
+#define configNUMBER_OF_CORES                   2
 #define configTICK_CORE                         0
 #define configRUN_MULTIPLE_PRIORITIES           1
 #define configUSE_CORE_AFFINITY                 1
 
-/* * 定義 FreeRTOS SMP 使用的硬體自旋鎖編號
- * 選擇 16 和 17 是為了避開 SDK 內部佔用的低編號鎖 (0-15)
- */
-#define configSMP_SPINLOCK_0             16
-#define configSMP_SPINLOCK_1             17
+/* 定義 FreeRTOS SMP 使用的硬體自旋鎖編號 (避開 SDK 0-15) */
+#define configSMP_SPINLOCK_0                    16
+#define configSMP_SPINLOCK_1                    17
 
-/* * 核心間通訊 (IPI) 使用的門鈴中斷
- * RP2350 預設通常使用 16 
- */
-#define configSOFT_INTERRUPT_VECTOR      16
+/* 核心間通訊 (IPI) 使用的門鈴中斷 */
+#define configSOFT_INTERRUPT_VECTOR             16
 
 /* 官方版 Port 需要這個來對接 SDK 的 Spinlock */
 #define configUSE_PASSIVE_IDLE_HOOK             0
@@ -79,5 +83,9 @@ extern void vApplicationAssert( const char *pcFileName, uint32_t ulLine );
 #define INCLUDE_xTaskGetSchedulerState          1
 #define INCLUDE_xTaskGetCurrentTaskHandle       1
 #define INCLUDE_xTaskCoreAffinitySet            1
+#define INCLUDE_xTimerPendFunctionCall          1
+#define INCLUDE_xTaskAbortDelay                 1
+#define INCLUDE_xTaskResumeFromISR              1
+#define INCLUDE_xQueueGetMutexHolder            1
 
 #endif /* FREERTOS_CONFIG_H */
