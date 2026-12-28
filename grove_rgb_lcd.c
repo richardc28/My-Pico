@@ -172,3 +172,15 @@ void grove_lcd_set_rgb(uint8_t r, uint8_t g, uint8_t b) {
         rgb_set_reg(REG_BLUE, b);
     }
 }
+
+void grove_lcd_sleep(void) {
+    grove_lcd_set_rgb(0, 0, 0);
+    grove_lcd_clear();
+    /* Display OFF (bit 2 cleared), cursor OFF, blink OFF */
+    lcd_send_cmd(LCD_DISPLAYCONTROL);
+}
+
+void grove_lcd_wake(void) {
+    lcd_send_cmd(LCD_DISPLAYCONTROL | LCD_DISPLAYON);
+    grove_lcd_clear();
+}

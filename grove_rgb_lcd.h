@@ -31,4 +31,10 @@ void grove_lcd_print_line(uint8_t row, const char *str);
 /* Set RGB backlight color (0..255 per channel) */
 void grove_lcd_set_rgb(uint8_t r, uint8_t g, uint8_t b);
 
+/* Turn display panel and RGB backlight completely off (sleep mode) */
+void grove_lcd_sleep(void);
+
+/* Turn display panel back on and clear stale text */
+void grove_lcd_wake(void);
+
 #endif /* GROVE_RGB_LCD_H */
